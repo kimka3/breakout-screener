@@ -1,6 +1,7 @@
 """Offline coverage regressions for the primary constituent source parser."""
 from __future__ import annotations
 
+from datetime import date
 import json
 import os
 from pathlib import Path
@@ -67,6 +68,11 @@ def kosdaq150_holdings(stock_count=150):
     return holdings
 
 
+def review_rows(isins, day):
+    return [{"gcode": isin, "itemCode": isin, "itemTitle": "종목 " + isin[3:9],
+             "businessDate": day.strftime("%Y.%m.%d")} for isin in isins]
+
+
 def kosdaq150_source(stock_count=150, *, holdings=None):
     return json.dumps({
         "pdfList": kosdaq150_holdings(stock_count) if holdings is None else holdings,
@@ -84,6 +90,9 @@ def kosdaq150_cache(stock_count=150):
 
 class ConstituentTests(unittest.TestCase):
     def setUp(self):
+        clock = patch.object(screener, "_kosdaq_today", return_value=date(2026, 10, 28))
+        self.today = clock.start()
+        self.addCleanup(clock.stop)
         self.tmp = tempfile.TemporaryDirectory(prefix="constituents-regression-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -185,6 +194,51 @@ class ConstituentTests(unittest.TestCase):
         for count in (29, 149, 151):
             with self.subTest(stock_count=count):
                 self.assert_kosdaq150_rejected(body=kosdaq150_source(count))
+
+    def test_kosdaq150_review_blocks_pre_change_basket_and_cache(self):
+        self.today.return_value = date(2026, 12, 15)
+        kosdaq150_cache().to_csv(self.kosdaq_cache, index=False)
+        for refresh in (False, True):
+            with self.subTest(refresh=refresh), \
+                 patch.object(screener, "_http_get", return_value=kosdaq150_page(
+                     basis_date="2026-12-10")) as fetch, \
+                 patch.object(screener, "_http_post") as post, self.assertRaises(SystemExit):
+                screener.load_kosdaq150(refresh=refresh)
+            fetch.assert_called_once()
+            post.assert_not_called()
+
+    def test_kosdaq150_review_excludes_only_confirmed_residuals(self):
+        day = date(2026, 12, 11)
+        members, removed = screener._kosdaq_review(day)
+        self.assertEqual(len(members), 150)
+        self.assertIn("KR7348370008", removed)
+        for extras in ([], ["KR7348370008"], sorted(removed)):
+            rows = review_rows(sorted(members) + extras, day)
+            result = screener._kiwoom_kosdaq150_holdings({"pdfList": rows}, day)
+            self.assertEqual(len(result), 150)
+            self.assertEqual(set(result.ticker), {s[3:9] for s in members})
+            self.assertIn("0009K0", set(result.ticker))
+            self.assertNotIn("348370", set(result.ticker))
+
+    def test_kosdaq150_review_rejects_unknown_missing_or_invalid_extras(self):
+        day = date(2026, 12, 15)
+        members, removed = screener._kosdaq_review(day)
+        valid = review_rows(sorted(members), day)
+        extra = review_rows(sorted(removed), day)[0]
+        unknown = review_rows(["KR7999999000"], day)[0]
+        for rows in (valid + [unknown], valid[:-1] + [extra], valid + [extra, extra],
+                     valid + [dict(extra, itemCode="invalid")],
+                     valid + [dict(extra, businessDate="2026.12.10")]):
+            with self.subTest(count=len(rows)), self.assertRaises(ValueError):
+                screener._kiwoom_kosdaq150_holdings({"pdfList": rows}, day)
+
+    def test_kosdaq150_no_exclusions_before_or_after_review(self):
+        members, removed = screener._kosdaq_review(date(2026, 12, 15))
+        for day in (date(2026, 12, 10), date(2027, 6, 1)):
+            rows = review_rows(sorted(members) + [min(removed)], day)
+            with self.assertRaises(ValueError):
+                screener._kiwoom_kosdaq150_holdings({"pdfList": rows}, day)
+            self.assertEqual(len(screener._kiwoom_kosdaq150_holdings({"pdfList": rows[1:]}, day)), 150)
 
     def test_kosdaq150_duplicate_stock_rows_are_never_silently_deduplicated(self):
         replaced = kosdaq150_holdings()

@@ -22,6 +22,7 @@ import json
 import math
 import os
 import pickle
+import re
 import ssl
 import sys
 import time
@@ -181,6 +182,7 @@ def load_sp500(refresh: bool = False) -> pd.DataFrame:
 
 
 KOSDAQ150_CSV = CACHE_DIR / "kosdaq150_constituents.csv"
+KOSDAQ150_REVIEW = BASE_DIR / "data" / "kosdaq150.json"
 KIWOOM_KOSDAQ150 = "https://www.kiwoometf.com/service/etf/KO02010200M?gcode=316670"
 KIWOOM_KOSDAQ150_PDF = "https://www.kiwoometf.com/service/etf/KO02010200MAjax4"
 
@@ -242,8 +244,6 @@ def load_kospi_all(refresh: bool = False) -> pd.DataFrame:
 
 def _validate_kosdaq150(df: pd.DataFrame) -> pd.DataFrame:
     """공식 ETF PDF가 현금이나 일부 종목만 담긴 응답이면 사용하지 않는다."""
-    import re
-
     required = {"ticker", "name", "sector"}
     if not required.issubset(df.columns):
         raise ValueError("필수 열이 없습니다")
@@ -260,7 +260,6 @@ def _validate_kosdaq150(df: pd.DataFrame) -> pd.DataFrame:
 
 def _kiwoom_kosdaq150_date(page: str) -> date:
     """요약 목록이 아닌 해당 상품의 공시 기준일로 전체 PDF 목록을 조회한다."""
-    import re
     from lxml import html
 
     root = html.fromstring(page)
@@ -281,13 +280,47 @@ def _kiwoom_kosdaq150_date(page: str) -> date:
     return date.fromisoformat(basis_dates[0])
 
 
-def _kiwoom_kosdaq150_holdings(payload: dict, basis_date: date) -> pd.DataFrame:
-    import re
+def _kosdaq_today() -> date:
+    return datetime.now(ZoneInfo("Asia/Seoul")).date()
 
+
+def _kosdaq_review(as_of: date, *, basis: date | None = None):
+    """Use the exchange's dated membership, never an unconditional ticker blacklist."""
+    review = json.loads(KOSDAQ150_REVIEW.read_text(encoding="utf-8"))
+    start = date.fromisoformat(review["effective"])
+    end = date.fromisoformat(review["expires"])
+    if start >= end:
+        raise ValueError("KRX 명단 적용기간 오류")
+    if basis is not None and (basis > as_of or basis < start <= as_of or basis < end <= as_of):
+        raise ValueError("KIWOOM 기준일이 현재 KRX 적용기간과 다릅니다")
+    if not start <= as_of < end:
+        return None
+    members, removed = review["members"], review["removed"]
+    if not isinstance(members, list) or not isinstance(removed, list):
+        raise ValueError("KRX 명단 형식 오류")
+    codes = members + removed
+    if (len(members) != 150
+            or not all(isinstance(s, str) and re.fullmatch(r"KR7[0-9][0-9A-Z]{5}[0-9]{3}", s)
+                       for s in codes)
+            or len({s[3:9] for s in codes}) != len(codes)):
+        raise ValueError("KRX 구성·편출 명단 오류")
+    return set(members), set(removed)
+
+
+def _checked_kosdaq_cache(cached: pd.DataFrame, today: date) -> pd.DataFrame:
+    checked = _validate_kosdaq150(cached)
+    saved = datetime.fromtimestamp(KOSDAQ150_CSV.stat().st_mtime, ZoneInfo("Asia/Seoul")).date()
+    review = _kosdaq_review(today, basis=min(saved, today))
+    if review and set(checked["ticker"]) != {s[3:9] for s in review[0]}:
+        raise ValueError("캐시가 현재 KRX 명단과 일치하지 않습니다")
+    return checked
+
+
+def _kiwoom_kosdaq150_holdings(payload: dict, basis_date: date) -> pd.DataFrame:
     holdings = payload.get("pdfList") if isinstance(payload, dict) else None
     if not isinstance(holdings, list):
         raise ValueError("KIWOOM 구성내역 목록 형식이 유효하지 않습니다")
-    rows = []
+    stocks = {}
     seen = set()
     expected_date = basis_date.strftime("%Y.%m.%d")
     for holding in holdings:
@@ -309,26 +342,47 @@ def _kiwoom_kosdaq150_holdings(payload: dict, basis_date: date) -> pd.DataFrame:
         if ticker in seen:
             raise ValueError("KIWOOM 구성내역에 중복 종목이 있습니다")
         seen.add(ticker)
-        rows.append({"ticker": ticker, "name": name.strip(), "sector": ""})
-    return _validate_kosdaq150(pd.DataFrame(rows, columns=["ticker", "name", "sector"]))
+        stocks[isin] = {"ticker": ticker, "name": name.strip(), "sector": ""}
+
+    review = _kosdaq_review(basis_date)
+    if review:
+        members, removed = review
+        missing = members - stocks.keys()
+        extra = stocks.keys() - members
+        unknown = extra - removed
+        if missing or unknown:
+            print(f"[KOSDAQ 150] KRX 대조 실패: 누락 {len(missing)}, 미확인 {len(unknown)}",
+                  file=sys.stderr)
+            raise ValueError("KRX 명단에 없는 주식 또는 누락된 구성종목이 있습니다")
+        # Only drop confirmed exclusions after ALL current members have been found.
+        for isin in sorted(extra):
+            stock = stocks.pop(isin)
+            print(f"[KOSDAQ 150] KRX 편출 잔여분 제외: {stock['ticker']}")
+        print(f"[KOSDAQ 150] {basis_date} KRX 구성종목 150개 일치")
+    else:
+        print(f"[KOSDAQ 150] {basis_date} 적용 KRX 명단 없음: ETF 원본 150개만 허용",
+              file=sys.stderr)
+    return _validate_kosdaq150(pd.DataFrame(stocks.values(), columns=["ticker", "name", "sector"]))
 
 
 def load_kosdaq150(refresh: bool = False) -> pd.DataFrame:
     """KIWOOM 코스닥150의 공식 전체 PDF 구성내역에서 코드와 이름을 받는다.
 
     KRX 구성종목 API는 로그인 세션이 필요해 무인 GitHub Actions에 맞지 않는다.
-    상품·기초지수·기준일을 확인하고 현금을 제외한 고유 주식 150개만 사용한다.
+    현금과 KRX 명단으로 확인된 편출 잔여분만 제외하고 고유 주식 150개를 검증한다.
     """
+    today = _kosdaq_today()
     if not refresh:
         cached = _read_cached_csv(KOSDAQ150_CSV, dtype={"ticker": str})
         if cached is not None:
             try:
-                return _validate_kosdaq150(cached)
+                return _checked_kosdaq_cache(cached, today)
             except ValueError as exc:
                 print(f"[warn] 코스닥150 캐시가 유효하지 않아 새로 받습니다: {exc}", file=sys.stderr)
 
     try:
         basis_date = _kiwoom_kosdaq150_date(_http_get(KIWOOM_KOSDAQ150))
+        _kosdaq_review(today, basis=basis_date)
         payload = json.loads(_http_post(KIWOOM_KOSDAQ150_PDF, {
             "schGubun1": "316670", "startDate": basis_date.strftime("%Y%m%d"),
         }, referer=KIWOOM_KOSDAQ150))
@@ -341,7 +395,7 @@ def load_kosdaq150(refresh: bool = False) -> pd.DataFrame:
             KOSDAQ150_CSV, max_age_days=float("inf"), dtype={"ticker": str})
         if cached is not None:
             try:
-                cached = _validate_kosdaq150(cached)
+                cached = _checked_kosdaq_cache(cached, today)
                 print(f"[warn] 코스닥150 목록 갱신 실패({exc}). 캐시를 사용합니다.", file=sys.stderr)
                 return cached
             except ValueError:
@@ -851,6 +905,9 @@ def write_summary(rows, markets, args, out_path: Path, top=8):
     """
     when = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M")
     lines = [f"[돌파 스크리너] {when} KST", "", f"{args.ma}일선 돌파", ""]
+    if getattr(args, "unavailable_markets", None):
+        lines[1:1] = ["부분 갱신 · 아래 시장은 결과에서 제외했습니다."] + [
+            f"{item['label']}: {item['reason']}" for item in args.unavailable_markets]
     if getattr(args, "date", None):
         lines.extend([f"과거 가격 기준 {args.date} · 구성종목과 재무지표는 현재 조회 자료", ""])
 
@@ -921,6 +978,7 @@ def write_html(charts, args, markets, out_path: Path):
         "historicalAsOf": getattr(args, "date", None),
         "fundamentalsAsOf": getattr(args, "fundamentals_as_of", None),
         "markets": markets,
+        "unavailableMarkets": getattr(args, "unavailable_markets", []),
         "maPeriod": args.ma,
         "volWindow": args.vol_window,
         "volMult": args.vol_mult,
@@ -973,6 +1031,225 @@ def result_columns(args):
             "quote_return_since_%"]
 
 
+class MarketUnavailable(Exception):
+    """Public, provider-independent reason for dropping one entire market."""
+
+
+def _scan_market(mk, args, tickers, start_date, end_date):
+    """Keep results local until both strategies pass the market's quality checks."""
+    spec = MARKETS[mk]
+    if args.tickers is not None:
+        meta = pd.DataFrame({"ticker": tickers})
+        meta["name"] = ""
+        meta["sector"] = ""
+    else:
+        try:
+            meta = spec["loader"](refresh=args.refresh_list)
+        except (SystemExit, Exception) as exc:
+            # Older providers use SystemExit for an unavailable universe.
+            raise MarketUnavailable("구성종목 수집 또는 검증 실패") from exc
+    meta["ticker"] = meta["ticker"].astype(str)
+    for column in ("name", "sector"):
+        meta[column] = meta[column].fillna("").astype(str)
+    meta["yahoo"] = meta["ticker"].map(spec["to_yahoo"])
+
+    print(f"\n[{spec['label']}] 대상 {len(meta)}종목")
+    prices = download_prices(meta["yahoo"].tolist(), start_date, end_date,
+                             use_cache=not args.no_cache, market=mk)
+    n_failed = len(set(meta["yahoo"]) - set(prices))
+    # Freeze one live instant for this market's bar cutoff and month choice.
+    market_as_of = datetime.now(ZoneInfo(spec["tz"]))
+    monthly_target, monthly_endpoint = None, None
+    if args.with_monthly and not args.date:
+        monthly_target, monthly_endpoint = completed_month(mk, market_as_of)
+    # Monthly charts also show the latest completed daily close. Remove the
+    # in-progress daily bar before either strategy consumes the same feed.
+    prices = {t: drop_partial_bar(df, mk, as_of=market_as_of) for t, df in prices.items()}
+    downloaded_prices = prices
+    download_tickers = meta["yahoo"].tolist()
+
+    # 지수 편입 명단 대신 시장 전체를 받는 경우, 하루 몇 천만 원어치만
+    # 거래되는 종목이 섞인다. 그런 종목은 '직전 평균 거래량의 2배' 가 몇 백
+    # 주만으로 성립해 신호가 아니라 잡음이 된다. 실제로 사고팔 수 있는
+    # 규모만 남긴다. 걸러낸 수는 출력에 남겨 조용히 줄어들지 않게 한다.
+    floor = (args.min_turnover * 1e8 if args.min_turnover is not None
+             else spec.get("min_turnover"))
+    if floor:
+        liquid = {tk: df for tk, df in prices.items()
+                  if average_turnover(df) >= floor}
+        n_thin = len(prices) - len(liquid)
+        if n_thin:
+            print(f"[{spec['label']}] 거래대금 하한({floor / 1e8:.0f}억) 미달 "
+                  f"{n_thin}종목 제외 — {len(liquid)}종목 스캔")
+        prices = liquid
+        meta = meta[meta["yahoo"].isin(prices)].reset_index(drop=True)
+
+    # Validate and recover before monthly bars, RS, or daily signals consume
+    # the data. Nonempty responses and cache hits can still omit sessions.
+    monthly_as_of = end_date if args.date else market_as_of
+    monthly_since = ((pd.Period(pd.Timestamp(monthly_as_of).date(), freq="M") - 16)
+                     .start_time if args.with_monthly else None)
+    quality_window = max(args.ma, args.vol_window) + args.lookback + 1
+    prices, recovery = recover_price_sessions(
+        prices, mk, start_date, end_date, quality_window, monthly_since, args.price_basis,
+        required_end=monthly_endpoint, as_of=market_as_of)
+    if recovery["repaired"] and not args.no_cache:
+        try:
+            downloaded_prices.update(prices)
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            with price_cache_path(download_tickers, start_date, end_date).open("wb") as fh:
+                pickle.dump(downloaded_prices, fh)
+        except OSError as exc:
+            print(f"[warn] 복구 시세 캐시 저장 실패: {exc}", file=sys.stderr)
+
+    rs_frames = {(mk, ticker): frame for ticker, frame in prices.items()
+                 if isinstance(frame, pd.DataFrame) and not frame.empty}
+    mr, mc, ms = [], [], None
+    if args.with_monthly:
+        from monthly_breakout import scan_monthly_market
+
+        # Live runs switch after the last exchange session closes, not after
+        # local midnight. Date-only --date keeps its historical convention.
+        mr, mc, ms = scan_monthly_market(
+            prices, meta, mk, monthly_as_of, args.price_basis,
+            target_month=monthly_target, expected_last_session=monthly_endpoint)
+        print(f"[{spec['label']} / 장기] 기준월 {ms['targetMonth']} · "
+              f"{ms['scanned']}종목 평가 · {ms['hits']}건")
+        if not ms["scanned"] or ms.get("degraded"):
+            raise MarketUnavailable("월봉 이력 부족 또는 거래일 누락")
+    # 과거 데이터가 짧으면 이동평균이 계산되지 않아 신호가 조용히 사라진다.
+    # MA 는 앞선 ma 봉이 있어야 나오므로, 검색 구간 전체를 평가하려면
+    # ma + lookback 봉이 필요하다. 그에 못 미치는 종목을 따로 센다.
+    min_history = max(args.ma, args.vol_window)
+    need_full = min_history + args.lookback
+    n_no_hist = sum(1 for df in prices.values() if len(df) <= min_history)
+    prices = {t: df for t, df in prices.items() if len(df) > min_history}
+    invalid = []
+    for t, df in prices.items():
+        try:
+            basis = signal_price(df, args.price_basis)
+            raw_close = signal_price(df, "raw")
+            if pd.isna(basis.iloc[-1]) or pd.isna(raw_close.iloc[-1]):
+                raise ValueError("마지막 봉 가격이 유효하지 않습니다")
+            ma = basis.rolling(args.ma, min_periods=args.ma).mean()
+            volumes = pd.to_numeric(df["Volume"], errors="coerce").astype(float)
+            volumes = volumes.where(volumes.map(math.isfinite) & (volumes >= 0))
+            avg_vol = volumes.shift(1).rolling(args.vol_window,
+                                               min_periods=args.vol_window).mean()
+            evaluable = (basis.notna() & basis.shift(1).notna() & raw_close.notna()
+                         & ma.notna() & ma.shift(1).notna() & volumes.notna()
+                         & (avg_vol > 0))
+            if pd.isna(ma.iloc[-1]) or not evaluable.iloc[-args.lookback:].any():
+                raise ValueError("검색 구간의 가격·거래량으로 조건을 평가할 수 없습니다")
+        except (KeyError, ValueError) as exc:
+            invalid.append(t)
+            print(f"[{spec['label']}] {t} 판정 불가 — 제외: {exc}", file=sys.stderr)
+    prices = {t: df for t, df in prices.items() if t not in set(invalid)}
+    short = {t: len(df) for t, df in prices.items() if len(df) < need_full}
+    print(f"[{spec['label']}] 시세 확보 {len(prices)}종목"
+          + (f" (다운로드 실패 {n_failed}종목 — 스캔 제외)" if n_failed else ""))
+    if n_no_hist:
+        print(f"[{spec['label']}] 계산에 필요한 이력이 부족해 제외 {n_no_hist}종목")
+    if short:
+        sample = ", ".join(f"{t}({n}봉)" for t, n in list(short.items())[:8])
+        print(f"[{spec['label']}] 이력이 짧아 검색 구간 일부만 평가됨 {len(short)}종목: {sample}"
+              + (" ..." if len(short) > 8 else ""))
+    if not prices:
+        raise MarketUnavailable("판정 가능한 일봉 시세 없음")
+
+    # 기준 거래일은 최댓값이 아니라 최빈값으로 잡는다. 한두 종목이 남들보다
+    # 하루 앞선 봉을 갖고 있는 경우가 있어, 최댓값을 쓰면 헤더에 찍히는 날짜가
+    # 정작 대부분 종목의 데이터보다 하루 앞서게 된다.
+    # 야후가 종목에 따라 거래일을 통째로 빠뜨리는 일이 있다(환경에 따라 다르다).
+    # 빠진 날이 검색 구간 안에 있으면 "전일 아래 → 당일 위" 가 실제로는
+    # 없었는데 있는 것처럼 보여 가짜 돌파가 만들어진다. 놓치는 것보다 나쁘다.
+    # 전 종목의 날짜 분포로 그 시장의 거래일 달력을 만들어 대조한다.
+    gaps = missing_price_sessions(prices, quality_window)
+    gapped = list(gaps)
+
+    degraded = len(gapped) > len(prices) * 0.2
+    if gapped and not degraded:
+        sample = ", ".join(gapped[:8]) + (" ..." if len(gapped) > 8 else "")
+        print(f"[{spec['label']}] 거래일 누락으로 제외 {len(gapped)}종목: {sample}")
+        prices = {t: df for t, df in prices.items() if t not in set(gapped)}
+    elif degraded:
+        miss = sorted({d.date().isoformat() for days in gaps.values() for d in days})
+        print(f"[{spec['label']}] ★ 거래일 결손이 광범위합니다: "
+              f"{len(gapped)}/{len(prices)}종목. 빠진 날짜: {', '.join(miss[:5])}"
+              + (" ..." if len(miss) > 5 else ""), file=sys.stderr)
+        print(f"[{spec['label']}] ★ 없던 교차가 신호로 잡힐 수 있어 이 결과는 "
+              f"게시하지 않습니다.", file=sys.stderr)
+        raise MarketUnavailable("일봉 거래일 누락이 허용 범위 초과")
+
+    last_dates = Counter(df.index.max().normalize() for df in prices.values())
+    latest, n_at_latest = last_dates.most_common(1)[0]
+    n_stale = len(prices) - n_at_latest
+    note = f" (그 외 {n_stale}종목은 날짜 다름)" if n_stale else ""
+    print(f"[{spec['label']}] 기준 거래일 {latest.date()} — {n_at_latest}종목{note}")
+
+    info = meta.set_index("yahoo")[["ticker", "name", "sector"]].to_dict("index")
+    rows, charts = [], []
+
+    for yt, df in prices.items():
+        sig = find_signals(df, args.ma, args.vol_window, args.vol_mult, args.price_basis,
+                           require_hold=not args.no_hold)
+        if sig.empty:
+            continue
+        # 최근 lookback 거래일 이내의 신호만
+        cutoff = df.index[-args.lookback] if len(df.index) >= args.lookback else df.index[0]
+        sig = sig[sig["date"] >= cutoff]
+        for _, r in sig.iterrows():
+            m = info.get(yt, {})
+            dec = spec["decimals"]
+            rows.append(
+                {
+                    "market": mk,
+                    "date": pd.Timestamp(r["date"]).date(),
+                    "ticker": m.get("ticker", yt),
+                    "name": m.get("name", ""),
+                    "sector": m.get("sector", ""),
+                    "close": round(r["close"], dec),
+                    "signal_close": round(r["signal_close"], 4),
+                    f"ma{args.ma}": round(r["ma"], dec),
+                    "above_ma_%": round(r["above_ma_pct"], 2),
+                    "volume": int(r["volume"]),
+                    f"avg_vol_{args.vol_window}d": int(r["avg_vol"]),
+                    "vol_ratio": round(r["vol_ratio"], 2),
+                    "last_close": round(r["last_close"], dec),
+                    "last_signal_close": round(r["last_signal_close"], 4),
+                    "last_above_ma_%": round(r["last_pct"], 2),
+                    "return_since_%": round((r["last_close"] / r["close"] - 1) * 100, 2),
+                    "bars_since": int(r["bars_since"]),
+                    "price_basis": args.price_basis,
+                    "_y": yt,
+                }
+            )
+            if args.html:
+                c = build_series(df, r, args, m.get("ticker", yt), m.get("name", ""),
+                                 m.get("sector", ""), market=mk)
+                c["_y"] = yt
+                charts.append(c)
+
+    summary = {
+        "id": mk,
+        "label": spec["label"],
+        "currency": spec["currency"],
+        "decimals": spec["decimals"],
+        "latest": str(latest.date()),
+        "scanned": len(prices),
+        "failed": n_failed,
+        "invalidData": len(invalid),
+        "noHistory": n_no_hist,
+        "shortHistory": len(short),
+        "gapped": len(gapped),
+        "recovery": recovery,
+        "degraded": bool(degraded),
+        "stale": n_stale,
+        "hits": len(rows),
+    }
+    return rows, charts, summary, mr, mc, ms, rs_frames
+
+
 def main() -> int:
     p = argparse.ArgumentParser(
         description="S&P 500·KOSPI·KOSDAQ 150 이동평균선 돌파 스크리너",
@@ -1011,6 +1288,7 @@ def main() -> int:
             p.error(f"--{name.replace('_', '-')}는 양의 정수여야 합니다")
     if not math.isfinite(args.vol_mult) or args.vol_mult <= 0:
         p.error("--vol-mult는 유한한 양수여야 합니다")
+    tickers = None
     if args.tickers is not None:
         if args.market == "all":
             p.error("--tickers에는 --market sp500, kospi 또는 kosdaq150을 지정하세요")
@@ -1041,223 +1319,37 @@ def main() -> int:
     rows, charts, market_summaries = [], [], []
     monthly_rows, monthly_charts, monthly_markets = [], [], []
     rs_frames = {}
-    scan_errors = []
+    args.unavailable_markets = []
 
     for mk in selected:
-        spec = MARKETS[mk]
-        if args.tickers is not None:
-            meta = pd.DataFrame({"ticker": tickers})
-            meta["name"] = ""
-            meta["sector"] = ""
-        else:
-            meta = spec["loader"](refresh=args.refresh_list)
-        meta["ticker"] = meta["ticker"].astype(str)
-        for column in ("name", "sector"):
-            meta[column] = meta[column].fillna("").astype(str)
-        meta["yahoo"] = meta["ticker"].map(spec["to_yahoo"])
-
-        print(f"\n[{spec['label']}] 대상 {len(meta)}종목")
-        prices = download_prices(meta["yahoo"].tolist(), start_date, end_date,
-                                 use_cache=not args.no_cache, market=mk)
-        n_failed = len(set(meta["yahoo"]) - set(prices))
-        # Freeze one live instant for this market's bar cutoff and month choice.
-        market_as_of = datetime.now(ZoneInfo(spec["tz"]))
-        monthly_target, monthly_endpoint = None, None
-        if args.with_monthly and not args.date:
-            monthly_target, monthly_endpoint = completed_month(mk, market_as_of)
-        # Monthly charts also show the latest completed daily close. Remove the
-        # in-progress daily bar before either strategy consumes the same feed.
-        prices = {t: drop_partial_bar(df, mk, as_of=market_as_of) for t, df in prices.items()}
-        downloaded_prices = prices
-        download_tickers = meta["yahoo"].tolist()
-
-        # 지수 편입 명단 대신 시장 전체를 받는 경우, 하루 몇 천만 원어치만
-        # 거래되는 종목이 섞인다. 그런 종목은 '직전 평균 거래량의 2배' 가 몇 백
-        # 주만으로 성립해 신호가 아니라 잡음이 된다. 실제로 사고팔 수 있는
-        # 규모만 남긴다. 걸러낸 수는 출력에 남겨 조용히 줄어들지 않게 한다.
-        floor = (args.min_turnover * 1e8 if args.min_turnover is not None
-                 else spec.get("min_turnover"))
-        if floor:
-            liquid = {tk: df for tk, df in prices.items()
-                      if average_turnover(df) >= floor}
-            n_thin = len(prices) - len(liquid)
-            if n_thin:
-                print(f"[{spec['label']}] 거래대금 하한({floor / 1e8:.0f}억) 미달 "
-                      f"{n_thin}종목 제외 — {len(liquid)}종목 스캔")
-            prices = liquid
-            meta = meta[meta["yahoo"].isin(prices)].reset_index(drop=True)
-
-        # Validate and recover before monthly bars, RS, or daily signals consume
-        # the data. Nonempty responses and cache hits can still omit sessions.
-        monthly_as_of = end_date if args.date else market_as_of
-        monthly_since = ((pd.Period(pd.Timestamp(monthly_as_of).date(), freq="M") - 16)
-                         .start_time if args.with_monthly else None)
-        quality_window = max(args.ma, args.vol_window) + args.lookback + 1
-        prices, recovery = recover_price_sessions(
-            prices, mk, start_date, end_date, quality_window, monthly_since, args.price_basis,
-            required_end=monthly_endpoint, as_of=market_as_of)
-        if recovery["repaired"] and not args.no_cache:
-            try:
-                downloaded_prices.update(prices)
-                CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                with price_cache_path(download_tickers, start_date, end_date).open("wb") as fh:
-                    pickle.dump(downloaded_prices, fh)
-            except OSError as exc:
-                print(f"[warn] 복구 시세 캐시 저장 실패: {exc}", file=sys.stderr)
-
-        rs_frames.update({(mk, ticker): frame for ticker, frame in prices.items()
-                          if isinstance(frame, pd.DataFrame) and not frame.empty})
-        if args.with_monthly:
-            from monthly_breakout import scan_monthly_market
-
-            # Live runs switch after the last exchange session closes, not after
-            # local midnight. Date-only --date keeps its historical convention.
-            mr, mc, ms = scan_monthly_market(
-                prices, meta, mk, monthly_as_of, args.price_basis,
-                target_month=monthly_target, expected_last_session=monthly_endpoint)
-            monthly_rows.extend(mr)
-            monthly_charts.extend(mc)
-            monthly_markets.append(ms)
-            print(f"[{spec['label']} / 장기] 기준월 {ms['targetMonth']} · "
-                  f"{ms['scanned']}종목 평가 · {ms['hits']}건")
-            if not ms["scanned"] or ms.get("degraded"):
-                scan_errors.append(spec["label"] + " 장기 월봉")
-        # 과거 데이터가 짧으면 이동평균이 계산되지 않아 신호가 조용히 사라진다.
-        # MA 는 앞선 ma 봉이 있어야 나오므로, 검색 구간 전체를 평가하려면
-        # ma + lookback 봉이 필요하다. 그에 못 미치는 종목을 따로 센다.
-        min_history = max(args.ma, args.vol_window)
-        need_full = min_history + args.lookback
-        n_no_hist = sum(1 for df in prices.values() if len(df) <= min_history)
-        prices = {t: df for t, df in prices.items() if len(df) > min_history}
-        invalid = []
-        for t, df in prices.items():
-            try:
-                basis = signal_price(df, args.price_basis)
-                raw_close = signal_price(df, "raw")
-                if pd.isna(basis.iloc[-1]) or pd.isna(raw_close.iloc[-1]):
-                    raise ValueError("마지막 봉 가격이 유효하지 않습니다")
-                ma = basis.rolling(args.ma, min_periods=args.ma).mean()
-                volumes = pd.to_numeric(df["Volume"], errors="coerce").astype(float)
-                volumes = volumes.where(volumes.map(math.isfinite) & (volumes >= 0))
-                avg_vol = volumes.shift(1).rolling(args.vol_window,
-                                                   min_periods=args.vol_window).mean()
-                evaluable = (basis.notna() & basis.shift(1).notna() & raw_close.notna()
-                             & ma.notna() & ma.shift(1).notna() & volumes.notna()
-                             & (avg_vol > 0))
-                if pd.isna(ma.iloc[-1]) or not evaluable.iloc[-args.lookback:].any():
-                    raise ValueError("검색 구간의 가격·거래량으로 조건을 평가할 수 없습니다")
-            except (KeyError, ValueError) as exc:
-                invalid.append(t)
-                print(f"[{spec['label']}] {t} 판정 불가 — 제외: {exc}", file=sys.stderr)
-        prices = {t: df for t, df in prices.items() if t not in set(invalid)}
-        short = {t: len(df) for t, df in prices.items() if len(df) < need_full}
-        print(f"[{spec['label']}] 시세 확보 {len(prices)}종목"
-              + (f" (다운로드 실패 {n_failed}종목 — 스캔 제외)" if n_failed else ""))
-        if n_no_hist:
-            print(f"[{spec['label']}] 계산에 필요한 이력이 부족해 제외 {n_no_hist}종목")
-        if short:
-            sample = ", ".join(f"{t}({n}봉)" for t, n in list(short.items())[:8])
-            print(f"[{spec['label']}] 이력이 짧아 검색 구간 일부만 평가됨 {len(short)}종목: {sample}"
-                  + (" ..." if len(short) > 8 else ""))
-        if not prices:
-            scan_errors.append(spec["label"])
+        label = MARKETS[mk]["label"]
+        try:
+            daily, series, summary, monthly, monthly_series, month_summary, frames = (
+                _scan_market(mk, args, tickers, start_date, end_date))
+        except Exception as exc:
+            # Do not publish exception text: upstream errors can contain URLs and credentials.
+            reason = str(exc) if isinstance(exc, MarketUnavailable) else "시세 수집 또는 계산 실패"
+            args.unavailable_markets.append({"id": mk, "label": label, "reason": reason})
+            cause = exc.__cause__ or exc
+            if isinstance(cause, SystemExit):
+                cause = cause.__cause__ or cause.__context__ or cause
+            trace = cause.__traceback__
+            while trace and trace.tb_next:
+                trace = trace.tb_next
+            where = f" at {trace.tb_frame.f_code.co_name}:{trace.tb_lineno}" if trace else ""
+            print(f"::warning::[{label}] {reason} ({type(cause).__name__}{where})", file=sys.stderr)
             continue
+        rows.extend(daily)
+        charts.extend(series)
+        market_summaries.append(summary)
+        if month_summary is not None:
+            monthly_rows.extend(monthly)
+            monthly_charts.extend(monthly_series)
+            monthly_markets.append(month_summary)
+        rs_frames.update(frames)
 
-        # 기준 거래일은 최댓값이 아니라 최빈값으로 잡는다. 한두 종목이 남들보다
-        # 하루 앞선 봉을 갖고 있는 경우가 있어, 최댓값을 쓰면 헤더에 찍히는 날짜가
-        # 정작 대부분 종목의 데이터보다 하루 앞서게 된다.
-        # 야후가 종목에 따라 거래일을 통째로 빠뜨리는 일이 있다(환경에 따라 다르다).
-        # 빠진 날이 검색 구간 안에 있으면 "전일 아래 → 당일 위" 가 실제로는
-        # 없었는데 있는 것처럼 보여 가짜 돌파가 만들어진다. 놓치는 것보다 나쁘다.
-        # 전 종목의 날짜 분포로 그 시장의 거래일 달력을 만들어 대조한다.
-        gaps = missing_price_sessions(prices, quality_window)
-        gapped = list(gaps)
-
-        degraded = len(gapped) > len(prices) * 0.2
-        if gapped and not degraded:
-            sample = ", ".join(gapped[:8]) + (" ..." if len(gapped) > 8 else "")
-            print(f"[{spec['label']}] 거래일 누락으로 제외 {len(gapped)}종목: {sample}")
-            prices = {t: df for t, df in prices.items() if t not in set(gapped)}
-        elif degraded:
-            miss = sorted({d.date().isoformat() for days in gaps.values() for d in days})
-            print(f"[{spec['label']}] ★ 거래일 결손이 광범위합니다: "
-                  f"{len(gapped)}/{len(prices)}종목. 빠진 날짜: {', '.join(miss[:5])}"
-                  + (" ..." if len(miss) > 5 else ""), file=sys.stderr)
-            print(f"[{spec['label']}] ★ 없던 교차가 신호로 잡힐 수 있어 이 결과는 "
-                  f"게시하지 않습니다.", file=sys.stderr)
-            scan_errors.append(spec["label"] + " 일봉")
-            continue
-
-        last_dates = Counter(df.index.max().normalize() for df in prices.values())
-        latest, n_at_latest = last_dates.most_common(1)[0]
-        n_stale = len(prices) - n_at_latest
-        note = f" (그 외 {n_stale}종목은 날짜 다름)" if n_stale else ""
-        print(f"[{spec['label']}] 기준 거래일 {latest.date()} — {n_at_latest}종목{note}")
-
-        info = meta.set_index("yahoo")[["ticker", "name", "sector"]].to_dict("index")
-        n_before = len(rows)
-
-        for yt, df in prices.items():
-            sig = find_signals(df, args.ma, args.vol_window, args.vol_mult, args.price_basis,
-                               require_hold=not args.no_hold)
-            if sig.empty:
-                continue
-            # 최근 lookback 거래일 이내의 신호만
-            cutoff = df.index[-args.lookback] if len(df.index) >= args.lookback else df.index[0]
-            sig = sig[sig["date"] >= cutoff]
-            for _, r in sig.iterrows():
-                m = info.get(yt, {})
-                dec = spec["decimals"]
-                rows.append(
-                    {
-                        "market": mk,
-                        "date": pd.Timestamp(r["date"]).date(),
-                        "ticker": m.get("ticker", yt),
-                        "name": m.get("name", ""),
-                        "sector": m.get("sector", ""),
-                        "close": round(r["close"], dec),
-                        "signal_close": round(r["signal_close"], 4),
-                        f"ma{args.ma}": round(r["ma"], dec),
-                        "above_ma_%": round(r["above_ma_pct"], 2),
-                        "volume": int(r["volume"]),
-                        f"avg_vol_{args.vol_window}d": int(r["avg_vol"]),
-                        "vol_ratio": round(r["vol_ratio"], 2),
-                        "last_close": round(r["last_close"], dec),
-                        "last_signal_close": round(r["last_signal_close"], 4),
-                        "last_above_ma_%": round(r["last_pct"], 2),
-                        "return_since_%": round((r["last_close"] / r["close"] - 1) * 100, 2),
-                        "bars_since": int(r["bars_since"]),
-                        "price_basis": args.price_basis,
-                        "_y": yt,
-                    }
-                )
-                if args.html:
-                    c = build_series(df, r, args, m.get("ticker", yt), m.get("name", ""),
-                                     m.get("sector", ""), market=mk)
-                    c["_y"] = yt
-                    charts.append(c)
-
-        market_summaries.append({
-            "id": mk,
-            "label": spec["label"],
-            "currency": spec["currency"],
-            "decimals": spec["decimals"],
-            "latest": str(latest.date()),
-            "scanned": len(prices),
-            "failed": n_failed,
-            "invalidData": len(invalid),
-            "noHistory": n_no_hist,
-            "shortHistory": len(short),
-            "gapped": len(gapped),
-            "recovery": recovery,
-            "degraded": bool(degraded),
-            "stale": n_stale,
-            "hits": len(rows) - n_before,
-        })
-
-    if scan_errors:
-        print("[error] 평가 불가 또는 광범위한 데이터 결손이 있는 시장: " + ", ".join(scan_errors)
-              + ". 정상적인 0건 결과와 구분하기 위해 출력을 갱신하지 않습니다.", file=sys.stderr)
+    if not market_summaries:
+        print("[error] 평가 가능한 시장이 없어 출력을 갱신하지 않습니다.", file=sys.stderr)
         return 1
 
     for s in market_summaries:
@@ -1331,6 +1423,7 @@ def main() -> int:
             "generatedAt": datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d %H:%M") + " KST",
             "historicalAsOf": args.date, "fundamentalsAsOf": args.fundamentals_as_of,
             "markets": monthly_markets, "hits": monthly_charts,
+            "unavailableMarkets": args.unavailable_markets,
             "maPeriod": 10, "belowMonths": 6, "volWindow": 3, "volMult": 1,
             "volumeFilter": True, "volumeComparison": "gt",
             "lookback": 1, "priceBasis": args.price_basis, "requireHold": False,
